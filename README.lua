@@ -1,6 +1,6 @@
 --[[
 =============================================================
-  W1lteGameYT Hub  |  Best Rivals  |  v2 (optimized build)
+  W1lteGameYT Hub  |  Best Rivals  |  v3
 -------------------------------------------------------------
   Original: W1lteGameYT (aimbot skeleton only)
   Base build adds:
@@ -30,6 +30,21 @@
     +  R6 dead bone pair removed, tick() -> os.clock()
     +  config persists to disk, rejoin keeps your settings
     +  ESP visible check skips targets beyond a range gate
+
+  v3 pass:
+    A  aim point switchable: mouse cursor (default) / screen center
+       - FOV, target pick, nearest-hitbox pick and the aim step all use
+         the same aim point, so games that shoot at the cursor work
+    B  second-stage lock (fine re-locate): after the coarse lock settles
+       the hub re-rays the hitboxes, settles on the best visible part and
+       re-aims with sharper smoothing
+    C  wider lock-part list: Head / UpperTorso / LowerTorso / Torso /
+       LeftArm / RightArm / LeftLeg / RightLeg / HumanoidRootPart / Nearest
+       (R15 + R6 names both resolved, arm/leg falls back to the R6 name)
+    D  fixes: anti-spectate no longer hides your own avatar while disabled,
+       player/character connections and part cache are really released,
+       ESP "Visible Only" no longer draws far targets through walls,
+       Reset Settings also restores the in-memory config
 =============================================================
 ]]
 
@@ -168,6 +183,11 @@ local Cfg = {
         Smoothing = 8,
         Delay = 0.07,
         Part = "Head",
+        AimOrigin = "Mouse",     -- "Mouse" = cursor position, "Center" = screen center
+        SecondLock = true,       -- v3: fine re-locate pass after the lock settles
+        SecondLockDelay = 0.12,  -- s: run the fine pass after this long on target
+        SecondLockRadius = 14,   -- px: run it earlier if the aim is already this close
+        SecondLockGain = 2,      -- fine pass smoothing divisor (higher = snappier)
         VisibleOnly = true,
         TeamCheck = "FFA",
         Prediction = 0.12,
@@ -185,6 +205,20 @@ local Cfg = {
         AntiSpectate = false,
     },
 }
+
+local function deepCopy(t)
+    local out = {}
+    for k, v in pairs(t) do
+        if type(v) == "table" then
+            out[k] = deepCopy(v)
+        else
+            out[k] = v
+        end
+    end
+    return out
+end
+
+local CfgDefaults = deepCopy(Cfg)
 
 local ColorEnemy  = Color3.fromRGB(255, 70, 70)
 local ColorAlly   = Color3.fromRGB(80, 220, 120)
@@ -274,6 +308,18 @@ local function w2s(pos)
     return Vector2.new(sp.X, sp.Y), (onScreen and sp.Z > 0)
 end
 
+-- v3: the point the aimbot measures from / moves toward.
+-- "Mouse"   -> the real cursor position (games whose crosshair is the cursor)
+-- "Center"  -> viewport center (games that lock the cursor and shoot center)
+local function getAimOrigin()
+    if Cfg.Aimbot.AimOrigin == "Center" then
+        local c = FrameCam or cam()
+        local vp = (c and c.ViewportSize) or Vector2.new(1920, 1080)
+        return Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+    end
+    return getMouse()
+end
+
 ---------------------------------------------------------------
 -- Part cache (fix #4)
 ---------------------------------------------------------------
@@ -313,16 +359,37 @@ local function getCharParts(char)
     return indexChar(char)
 end
 
+local CharConns = {}
+
+local function dropChar(char)
+    if not char then return end
+    CharParts[char] = nil
+    CharDirty[char] = nil
+    local list = CharConns[char]
+    if list then
+        for i = 1, #list do
+            local c = list[i]
+            if c then pcall(function() c:Disconnect() end) end
+        end
+    end
+    CharConns[char] = nil
+end
+
 local function watchChar(char)
     if not char or CharParts[char] then return end
     indexChar(char)
+    local list = {}
+    CharConns[char] = list
+
     -- accessories / tools add parts lazily; rebuild once when that happens
-    hook(char.ChildAdded, function()
+    local c1 = hook(char.ChildAdded, function()
         CharDirty[char] = true
     end)
-    hook(char.ChildRemoved, function()
+    local c2 = hook(char.ChildRemoved, function()
         CharDirty[char] = true
     end)
+    if c1 then list[#list + 1] = c1 end
+    if c2 then list[#list + 1] = c2 end
 end
 
 ---------------------------------------------------------------
@@ -533,9 +600,10 @@ local function drawPlayer(plr, d, cp, dist, c, boneSlot)
         return false
     end
 
-    -- range gate on the visibility ray: far targets skip the raycast
-    if Cfg.Esp.VisibleOnly and dist <= Cfg.Esp.VisibleRange then
-        if not canSeeBody(cp, head) then
+    -- range gate on the visibility ray: visible-only means far targets
+    -- are NOT drawn (they used to slip through and draw through walls)
+    if Cfg.Esp.VisibleOnly then
+        if dist > Cfg.Esp.VisibleRange or not canSeeBody(cp, head) then
             hideSet(d)
             return false
         end
@@ -689,25 +757,39 @@ local Aim = {
     DownAt = 0,
     Locked = nil,
     LockedAt = 0,
+    -- v3 second-stage lock state
+    FineTarget = nil,
+    FineAt = 0,
+    Fine = false,
+    FinePart = nil,
 }
 
-local function aimPartOf(cp)
-    local mode = Cfg.Aimbot.Part
-    if mode == "Head" then
-        return cp.parts.Head
-    elseif mode == "UpperTorso" then
-        return cp.parts.UpperTorso or cp.parts.Torso
-    elseif mode == "LowerTorso" then
-        return cp.parts.LowerTorso or cp.parts.Torso
-    elseif mode == "HumanoidRootPart" then
-        return cp.root
+-- v3: every selectable part, with the names it may carry per rig
+local PART_ALIAS = {
+    Head             = { "Head" },
+    UpperTorso       = { "UpperTorso" },
+    LowerTorso       = { "LowerTorso" },
+    Torso            = { "UpperTorso", "LowerTorso", "Torso" },
+    LeftArm          = { "LeftUpperArm", "Left Arm" },
+    RightArm         = { "RightUpperArm", "Right Arm" },
+    LeftLeg          = { "LeftUpperLeg", "Left Leg" },
+    RightLeg         = { "RightUpperLeg", "Right Leg" },
+    HumanoidRootPart = { "HumanoidRootPart", "Torso" },
+}
+
+local function configuredPart(cp)
+    local names = PART_ALIAS[Cfg.Aimbot.Part]
+    if not names then return nil end
+    for i = 1, #names do
+        local p = cp.parts[names[i]]
+        if p then return p end
     end
-    return cp.parts.Head
+    return nil
 end
 
 -- only the real hitboxes are raycast (fix #6)
 local function nearestVisiblePart(cp)
-    local mp = getMouse()
+    local mp = getAimOrigin()
     local best, bestD = nil, math.huge
     local list = (cp.rig == "R15") and HITBOX_R15 or HITBOX_R6
 
@@ -724,6 +806,13 @@ local function nearestVisiblePart(cp)
         end
     end
     return best
+end
+
+local function aimPartOf(cp)
+    if Cfg.Aimbot.Part == "Nearest" then
+        return nearestVisiblePart(cp) or cp.parts.Head or cp.root
+    end
+    return configuredPart(cp) or cp.parts.Head or cp.root
 end
 
 -- prediction: velocity lead plus gravity drop while the target is airborne (fix #11)
@@ -795,14 +884,14 @@ local function inFov(plr, tolerance)
     if not part then return false end
     local sp, on = w2s(predictPos(part, cp))
     if not on then return false end
-    return (sp - getMouse()).Magnitude <= Cfg.Aimbot.FOV * (tolerance or 1)
+    return (sp - getAimOrigin()).Magnitude <= Cfg.Aimbot.FOV * (tolerance or 1)
 end
 
 -- two stage pick: cheap screen distance pass, then a few raycasts (fix #7)
 local function pickTarget()
     local c = FrameCam or cam()
     if not c then return nil end
-    local mp = getMouse()
+    local mp = getAimOrigin()
     local camPos = c.CFrame.Position
 
     local cand = {}
@@ -851,6 +940,24 @@ local function pickTarget()
     return nil
 end
 
+-- v3 second-stage locate: once the coarse lock has settled, re-test the
+-- hitboxes and settle on the best visible one (configured part first)
+local function pickFinePart(cp)
+    if not cp then return nil end
+    local cfgPart = configuredPart(cp)
+    if cfgPart and canSee(cp, cfgPart.Position) then
+        return cfgPart
+    end
+    return nearestVisiblePart(cp) or cfgPart or cp.parts.Head or cp.root
+end
+
+local function resetFineLock()
+    Aim.FineTarget = nil
+    Aim.FineAt = 0
+    Aim.Fine = false
+    Aim.FinePart = nil
+end
+
 ---------------------------------------------------------------
 -- FOV circle / target line
 ---------------------------------------------------------------
@@ -885,11 +992,13 @@ hook(UIS.InputEnded, function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton2 then
         Aim.Down = false
         Aim.Locked = nil
+        resetFineLock()
     end
 end)
 
 hook(LP.CharacterRemoving, function()
     Aim.Locked = nil
+    resetFineLock()
     FrameCam = nil
 end)
 
@@ -916,7 +1025,9 @@ end
 local function watchInvis(char)
     if not char or InvisWatched[char] then return end
     InvisWatched[char] = true
-    applyInvisChar(char)
+    if Cfg.Privacy.AntiSpectate then
+        applyInvisChar(char)
+    end
     hook(char.DescendantAdded, function(d)
         if not Cfg.Privacy.AntiSpectate then return end
         local ok, isPart = pcall(function() return d:IsA("BasePart") end)
@@ -940,23 +1051,44 @@ local function restoreInvis()
 end
 
 hook(LP.CharacterAdded, function(char)
-    watchInvis(char)
+    if Cfg.Privacy.AntiSpectate then
+        watchInvis(char)
+    end
 end)
 
-if LP.Character then
+if LP.Character and Cfg.Privacy.AntiSpectate then
     watchInvis(LP.Character)
 end
 
 ---------------------------------------------------------------
 -- Player / character bookkeeping
 ---------------------------------------------------------------
+local PlayerConns = {}
+local PlayerLastChar = {}
+
 local function watchPlayer(plr)
     if not plr or plr == LP then return end
-    hook(plr.CharacterAdded, function(char)
+    local list = PlayerConns[plr]
+    if not list then
+        list = {}
+        PlayerConns[plr] = list
+    end
+    local c = hook(plr.CharacterAdded, function(char)
+        local prev = PlayerLastChar[plr]
+        if prev and prev ~= char then
+            dropChar(prev)
+        end
+        PlayerLastChar[plr] = char
         watchChar(char)
         local d = Sets[plr]
         if d then hideSet(d) end
+        if Aim.Locked == plr then
+            Aim.Locked = nil
+            resetFineLock()
+        end
     end)
+    if c then list[#list + 1] = c end
+
     if plr.Character then
         watchChar(plr.Character)
     end
@@ -972,10 +1104,23 @@ hook(Players.PlayerRemoving, function(plr)
         destroySet(d)
         Sets[plr] = nil
     end
-    local char = plr.Character
-    if char then
-        CharParts[char] = nil
-        CharDirty[char] = nil
+
+    local list = PlayerConns[plr]
+    if list then
+        for i = 1, #list do
+            local c = list[i]
+            if c then pcall(function() c:Disconnect() end) end
+        end
+    end
+    PlayerConns[plr] = nil
+    PlayerLastChar[plr] = nil
+
+    dropChar(plr.Character)
+    SeenStamp[plr] = nil
+
+    if Aim.Locked == plr then
+        Aim.Locked = nil
+        resetFineLock()
     end
 end)
 
@@ -1088,7 +1233,7 @@ local function onRender()
         local showCircle = Cfg.Aimbot.Enabled and Cfg.Aimbot.FOVCircle and Aim.Down
         fovCircle.Visible = showCircle
         if showCircle then
-            fovCircle.Position = getMouse()
+            fovCircle.Position = getAimOrigin()
             fovCircle.Radius = Cfg.Aimbot.FOV
         end
     end
@@ -1117,27 +1262,73 @@ local function onRender()
         end
 
         if not keep then
-            target = pickTarget()
-            if target then
-                Aim.Locked = target
+            local newTarget = pickTarget()
+            if newTarget ~= Aim.Locked then
+                resetFineLock()
+            end
+            if newTarget then
+                Aim.Locked = newTarget
                 Aim.LockedAt = now
             else
                 Aim.Locked = nil
             end
+            target = newTarget
         end
 
         if target then
             local part, cp = resolveAimPart(target, true)
             if part then
+                local mp = getAimOrigin()
+                local useFine = false
+
+                -- v3 second-stage locate: wait until the coarse lock has
+                -- settled (or the delay elapsed), then re-ray the hitboxes and
+                -- settle on the best visible part with a sharper aim step
+                if Cfg.Aimbot.SecondLock and cp then
+                    if Aim.FineTarget ~= target then
+                        Aim.FineTarget = target
+                        Aim.FineAt = now
+                        Aim.Fine = false
+                        Aim.FinePart = nil
+                    end
+
+                    local sp0, on0 = w2s(predictPos(part, cp))
+                    local converged = on0 and ((sp0 - mp).Magnitude <= Cfg.Aimbot.SecondLockRadius)
+
+                    if not Aim.Fine then
+                        if converged or (now - Aim.FineAt) >= Cfg.Aimbot.SecondLockDelay then
+                            Aim.Fine = true
+                            Aim.FineAt = now
+                            Aim.FinePart = pickFinePart(cp)
+                        end
+                    else
+                        local fp = Aim.FinePart
+                        if (not fp) or fp.Parent == nil
+                            or (Cfg.Aimbot.VisibleOnly and not canSee(cp, fp.Position)) then
+                            Aim.FinePart = pickFinePart(cp)
+                        end
+                    end
+
+                    if Aim.Fine and Aim.FinePart then
+                        part = Aim.FinePart
+                        useFine = true
+                    end
+                end
+
                 local sp, on = w2s(predictPos(part, cp))
                 if on then
-                    local mp = getMouse()
                     local dx = sp.X - mp.X
                     local dy = sp.Y - mp.Y
                     local dd = math.sqrt(dx * dx + dy * dy)
 
-                    if dd > Cfg.Aimbot.Deadzone then
-                        local smooth = math.max(Cfg.Aimbot.Smoothing, 1)
+                    local deadzone = Cfg.Aimbot.Deadzone
+                    local smooth = math.max(Cfg.Aimbot.Smoothing, 1)
+                    if useFine then
+                        deadzone = deadzone * 0.5
+                        smooth = math.max(1, smooth / math.max(1, Cfg.Aimbot.SecondLockGain))
+                    end
+
+                    if dd > deadzone then
                         -- frame-rate normalised so 144 fps locks the same speed as 60
                         local dtScale = clamp(dt * 60, 0.5, 2)
                         local step = math.max(dd / smooth, Cfg.Aimbot.MinStep) * dtScale
@@ -1163,6 +1354,7 @@ local function onRender()
         end
     else
         Aim.Locked = nil
+        resetFineLock()
         if lockLine then lockLine.Visible = false end
     end
 
@@ -1210,6 +1402,10 @@ local function cleanup()
 
     CharParts = {}
     CharDirty = {}
+    CharConns = {}
+    PlayerConns = {}
+    PlayerLastChar = {}
+    InvisWatched = {}
     SeenStamp = {}
 
     pcall(function()
@@ -1250,8 +1446,34 @@ aimTab:Slider("Min Step (px)", 0, 5, math.floor(Cfg.Aimbot.MinStep), function(v)
     Cfg.Aimbot.MinStep = v
     markDirty()
 end)
-aimTab:Dropdown("Lock Part", { "Head", "UpperTorso", "LowerTorso", "HumanoidRootPart", "Nearest" }, function(v)
+aimTab:Dropdown("Lock Part", {
+    "Head", "UpperTorso", "LowerTorso", "Torso",
+    "LeftArm", "RightArm", "LeftLeg", "RightLeg",
+    "HumanoidRootPart", "Nearest",
+}, function(v)
     Cfg.Aimbot.Part = v
+    resetFineLock()
+    markDirty()
+end)
+aimTab:Dropdown("Aim Point", { "Mouse Cursor", "Screen Center" }, function(v)
+    Cfg.Aimbot.AimOrigin = (v == "Screen Center") and "Center" or "Mouse"
+    markDirty()
+end)
+aimTab:Toggle("Second Lock (fine re-locate)", Cfg.Aimbot.SecondLock, function(v)
+    Cfg.Aimbot.SecondLock = v
+    if not v then resetFineLock() end
+    markDirty()
+end)
+aimTab:Slider("Second Lock Delay (ms)", 0, 1000, math.floor(Cfg.Aimbot.SecondLockDelay * 1000), function(v)
+    Cfg.Aimbot.SecondLockDelay = v / 1000
+    markDirty()
+end)
+aimTab:Slider("Second Lock Radius (px)", 2, 60, math.floor(Cfg.Aimbot.SecondLockRadius), function(v)
+    Cfg.Aimbot.SecondLockRadius = v
+    markDirty()
+end)
+aimTab:Slider("Second Lock Speed x", 1, 5, math.floor(Cfg.Aimbot.SecondLockGain), function(v)
+    Cfg.Aimbot.SecondLockGain = v
     markDirty()
 end)
 aimTab:Toggle("Visible Only (see = lock)", Cfg.Aimbot.VisibleOnly, function(v)
@@ -1347,7 +1569,10 @@ setTab:Toggle("Anti Spectate", Cfg.Privacy.AntiSpectate, function(v)
     Cfg.Privacy.AntiSpectate = v
     if v then
         local ch = LP.Character
-        if ch then watchInvis(ch) end
+        if ch then
+            watchInvis(ch)
+            applyInvisChar(ch)
+        end
     else
         restoreInvis()
     end
@@ -1363,6 +1588,19 @@ setTab:Button("Reset Settings", function()
             pcall(delfile, CFG_FILE)
         end
     end)
+    local function apply(src, dst)
+        for k, v in pairs(src) do
+            if type(v) == "table" and type(dst[k]) == "table" then
+                apply(v, dst[k])
+            else
+                dst[k] = v
+            end
+        end
+    end
+    pcall(apply, CfgDefaults, Cfg)
+    if not Cfg.Privacy.AntiSpectate then restoreInvis() end
+    resetFineLock()
+    markDirty()
 end)
 setTab:Button("Unload", function()
     pcall(cleanup)
